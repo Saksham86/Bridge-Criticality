@@ -1,0 +1,54 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Build and packaging output
+build/
+dist/
+*.egg-info/
+
+# Local environment/config files
+.env
+.env.*
+*.local
+
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+~$*
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Large/local datasets
+*.csv
+*.parquet
+*.xlsx
+*.xls
+dataset_in_csv_format/
+
+# Generated figures and reports
+fig*.png
+figure*.png
+*.pdf
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
