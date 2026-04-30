@@ -38,24 +38,24 @@ warnings.filterwarnings("ignore")
 # ── Path to your WIM database ─────────────────────────────────────────────────
 # Replace with the actual query that loads tbl_2021_03 from your database.
 # For standalone testing the script generates a synthetic stand-in dataset.
-DB_PATH = 'tbl_2021_03.csv'        # e.g. "data/tbl_2021_03.parquet"  or  None for demo
+DB_PATH = 'tbl_2021_08.csv'        # e.g. "data/tbl_2021_03.parquet"  or  None for demo
 
 # ── Bridge geometry (El Rosario I) ───────────────────────────────────────────
 N_SPANS       = 9                # number of spans
 BRIDGE_LENGTH = 264.4            # metres
 SPAN_LENGTH   = BRIDGE_LENGTH / N_SPANS   # ≈ 29.38 m (equal spans assumed)
-GRID_SIZE     = 0.2              # spatial resolution [m]
+GRID_SIZE     = 0.2             # spatial resolution [m]
 
 # ── Simulation settings ───────────────────────────────────────────────────────
-N_DAYS           = 200           # simulated working days
+N_DAYS           = 200      # simulated working days
 VEHICLES_PER_DAY = 444           # AADTT for El Rosario I site
 HIGHWAY_SPEED_KMH = 80.0         # assumed free-flow speed [km/h]
 WORKING_DAYS_YR  = 254           # Mexican standard (excludes weekends/holidays)
 RANDOM_SEED      = 42
 
 # ── Figure output paths ───────────────────────────────────────────────────────
-FIG6_PATH = "figure6_moment_envelope.png"
-FIG7_PATH = "figure7_exceedance_probability.png"
+FIG6_PATH = "fig6_test.png"
+FIG7_PATH = "fig7_test.png"
 
 # =============================================================================
 # 1.  DATA LOADING / DEMO DATASET
@@ -192,7 +192,7 @@ def build_vehicle_load_vector(row: pd.Series, grid_x: np.ndarray) -> np.ndarray:
     return loads
 
 
-def simulate_one_day(
+def simulate_one_lane(
     df: pd.DataFrame,
     grid_x: np.ndarray,
     gap_samples: np.ndarray,
@@ -200,6 +200,26 @@ def simulate_one_day(
     speed_kmh: float = HIGHWAY_SPEED_KMH,
     vehicles_per_day: int = VEHICLES_PER_DAY,
 ) -> list[dict]:
+    """
+    Sample one independent lane's worth of vehicles for one day.
+    Identical logic to the old simulate_one_day — kept separate so
+    two calls produce two statistically independent convoys.
+    """
+    idx      = rng.integers(0, len(df), size=vehicles_per_day)
+    sampled  = df.iloc[idx].reset_index(drop=True)
+
+    gap_secs  = rng.choice(gap_samples, size=vehicles_per_day, replace=True)
+    headways  = np.array([time_gap_to_distance(g, speed_kmh) for g in gap_secs])
+
+    convoy = []
+    current_pos = 0.0
+    for k in range(vehicles_per_day):
+        row       = sampled.iloc[k]
+        loads_map = build_vehicle_load_vector(row, grid_x)
+        convoy.append({"front_pos": current_pos, "axle_loads": loads_map})
+        current_pos += headways[k]
+
+    return convoy
     """
     Sample *vehicles_per_day* vehicles (with replacement) from *df*.
     Assign each vehicle a front-axle position on the road using sampled
@@ -419,67 +439,130 @@ def build_influence_matrix(
 # 4.  STEP 2b – COMPUTE BENDING MOMENT ENVELOPE FOR ONE DAY
 # =============================================================================
 
+# ── Lane factor constants (from paper Section 2.3) ───────────────────────────
+LANE_FACTOR_MOMENT = 1.0   # equal contribution per lane for bending moment
+LANE_FACTOR_SHEAR  = 0.45  # per lane for shear force
+
 def compute_daily_moment_envelope(
-    convoy: list[dict],
+    convoy_lane1: list[dict],
+    convoy_lane2: list[dict],
     grid_x: np.ndarray,
     U_M: np.ndarray,
     bridge_length: float,
-    lane_factor: float = 0.5,
-) -> np.ndarray:
+    lane_factor: float = LANE_FACTOR_MOMENT,
+) -> dict:
     """
-    Compute the absolute bending-moment envelope for one day of traffic by
-    sweeping the entire convoy across the bridge with a spatial step loop.
+    Compute signed bending moment envelope for one day with TWO independent
+    lanes superposed at every sweep step, consistent with paper Section 2.3.
 
-    ── Correction 1 : Dynamic convoy sweep ────────────────────────────────────
-    The previous implementation placed each vehicle at a fixed starting
-    position and computed a single static load state, producing isolated
-    'snapshot' moments rather than a continuous envelope.  The correct
-    approach is to translate a global *shift* variable from 0 to
-    (bridge_length + convoy_length) in steps of GRID_SIZE so that every
-    possible position of the train of vehicles is evaluated.  At each step
-    ALL axles that happen to lie on the bridge contribute simultaneously
-    (superposition), and the resulting moment vector updates the running
-    maximum envelope.
+    The paper states: "6 independent streams of synthetic traffic are generated
+    for each lane" and "an equal contribution is considered from each lane,
+    represented by a factor of 1" for bending moments.
 
-    ── Correction 3 : Lane factor ─────────────────────────────────────────────
-    This is a 2-D line model (single girder / beam line).  The authors
-    (Section 2.3) apply a lane distribution factor so that only a fraction
-    of the gross axle load is assigned to the structural model.  A factor of
-    0.5 is applied here, representing one-half the axle load per wheel line
-    (equal contribution from each lane, consistent with the paper's note
-    that "an equal contribution is considered from each lane, represented
-    by a factor of 1" for *two lanes*, implying 0.5 per lane on the beam).
+    Both lane convoys are swept simultaneously using the same shift variable.
+    At each shift step the axle load vectors from both lanes are summed before
+    multiplying by U_M — this correctly captures the worst-case simultaneous
+    loading from both lanes.
 
     Parameters
     ----------
-    convoy        : list of vehicle dicts produced by simulate_one_day().
-                    Each dict has:
-                      "front_pos"  – absolute road position of front axle [m]
-                      "axle_loads" – {local_offset_m: gross_axle_load_kN}
-    grid_x        : 1-D array of bridge section positions [m].
-    U_M           : Influence matrix, shape (n_grid, n_grid).
-                    U_M[i, j] = M at section j due to unit load at grid i.
-    bridge_length : Total bridge length [m].
-    lane_factor   : Fraction of gross axle load applied to the beam model
-                    (default 0.5 – one lane's share on a 2-lane bridge).
+    convoy_lane1 : list of vehicle dicts for lane 1 (slow lane)
+    convoy_lane2 : list of vehicle dicts for lane 2 (fast lane)
+    grid_x        : bridge grid positions [m]
+    U_M           : influence matrix (n_grid × n_grid)
+    bridge_length : total bridge length [m]
+    lane_factor   : per-lane axle load fraction (1.0 for bending moment)
 
     Returns
     -------
-    envelope : 1-D array [kN·m], length n_grid – absolute max moment at each
-               bridge section across all convoy sweep positions.
+    dict with keys:
+        'env_max' : sagging envelope [kN·m], shape (n_grid,)
+        'env_min' : hogging envelope [kN·m], shape (n_grid,)
     """
     n_grid = len(grid_x)
 
-    # ── Pre-compute the absolute road positions of every axle in the convoy ───
-    # We store them as a flat list of (road_position, factored_load_kN) pairs
-    # so that each sweep step is a simple vectorised filter rather than a
-    # nested Python loop over vehicles.
-    axle_road_positions = []   # absolute road position of each axle [m]
-    axle_road_loads     = []   # lane-factored axle load [kN]
+    def _extract_axles(convoy):
+        """Flatten a convoy into road-position and load arrays."""
+        positions, loads = [], []
+        for vehicle in convoy:
+            front    = vehicle["front_pos"]
+            axle_map = vehicle["axle_loads"]
+            for local_offset, gross_kN in axle_map.items():
+                positions.append(front + local_offset)
+                loads.append(gross_kN * lane_factor)
+        return np.array(positions, dtype=float), np.array(loads, dtype=float)
+
+    pos1, ld1 = _extract_axles(convoy_lane1)
+    pos2, ld2 = _extract_axles(convoy_lane2)
+
+    # Handle degenerate case
+    if len(pos1) == 0 and len(pos2) == 0:
+        return {"env_max": np.zeros(n_grid), "env_min": np.zeros(n_grid)}
+
+    # ── Sweep range: must cover both lanes' full extent ───────────────────────
+    # Union of both convoys determines the shift bounds.
+    all_pos   = np.concatenate([pos1, pos2]) if (len(pos1) and len(pos2)) \
+                else (pos1 if len(pos1) else pos2)
+    shift_min = all_pos.min()
+    shift_max = all_pos.max() - bridge_length
+
+    if shift_max < shift_min:
+        # Entire convoy shorter than bridge — still sweep across
+        shift_max = shift_min
+
+    n_steps = int(np.ceil((shift_max - shift_min) / GRID_SIZE)) + 1
+    shifts  = shift_min + np.arange(n_steps) * GRID_SIZE
+
+    env_max = np.zeros(n_grid)
+    env_min = np.zeros(n_grid)
+
+    for shift in shifts:
+        # ── Lane 1 axles on bridge ────────────────────────────────────────────
+        axle_loads_on_bridge = np.zeros(n_grid)
+
+        if len(pos1) > 0:
+            bp1      = pos1 - shift
+            on1      = (bp1 >= 0.0) & (bp1 <= bridge_length)
+            if np.any(on1):
+                gi1 = np.clip(np.round(bp1[on1] / GRID_SIZE).astype(int),
+                              0, n_grid - 1)
+                np.add.at(axle_loads_on_bridge, gi1, ld1[on1])
+
+        # ── Lane 2 axles on bridge — added to same load vector ────────────────
+        # This is the superposition: both lanes contribute simultaneously
+        # to the same structural model at every sweep position.
+        if len(pos2) > 0:
+            bp2      = pos2 - shift
+            on2      = (bp2 >= 0.0) & (bp2 <= bridge_length)
+            if np.any(on2):
+                gi2 = np.clip(np.round(bp2[on2] / GRID_SIZE).astype(int),
+                              0, n_grid - 1)
+                np.add.at(axle_loads_on_bridge, gi2, ld2[on2])
+
+        if not np.any(axle_loads_on_bridge):
+            continue
+
+        # ── Bending moment via superposition ──────────────────────────────────
+        M_vec = U_M.T @ axle_loads_on_bridge
+
+        # ── Update signed envelopes ───────────────────────────────────────────
+        env_max = np.maximum(env_max, M_vec)
+        env_min = np.minimum(env_min, M_vec)
+
+    return {"env_max": env_max, "env_min": env_min}
+    """
+    Returns a dict with keys 'env_max' and 'env_min':
+      env_max[j] = maximum (sagging) moment at section j across all sweep positions
+      env_min[j] = minimum (hogging) moment at section j across all sweep positions
+    """
+    n_grid = len(grid_x)
+
+    axle_road_positions = []
+    axle_road_loads     = []
 
     for vehicle in convoy:
-        front    = vehicle["front_pos"]         # road pos of front axle [m]
-        axle_map = vehicle["axle_loads"]        # {local_offset: gross_kN}
+        front    = vehicle["front_pos"]
+        axle_map = vehicle["axle_loads"]
         for local_offset, gross_kN in axle_map.items():
             axle_road_positions.append(front + local_offset)
             axle_road_loads.append(gross_kN * lane_factor)
@@ -487,81 +570,46 @@ def compute_daily_moment_envelope(
     axle_road_positions = np.array(axle_road_positions, dtype=float)
     axle_road_loads     = np.array(axle_road_loads,     dtype=float)
 
-    # ── Determine sweep range ─────────────────────────────────────────────────
-    # The convoy stretches from the earliest to the latest axle road position.
-    # We sweep a global 'shift' so that:
-    #   • shift = 0          → convoy at its natural road position
-    #   • shift < 0          → convoy not yet reached the bridge (lead-in)
-    #   • shift > 0          → convoy moves forward across the bridge
-    #
-    # Physically we need to evaluate every configuration from the moment the
-    # FIRST axle touches the bridge (bridge entry) to the moment the LAST axle
-    # leaves the bridge (bridge exit).
-    #
-    # Because the convoy positions are already absolute road coordinates we
-    # define the sweep shift relative to the bridge entrance (x = 0):
-    #   axle_on_bridge_pos = axle_road_pos - shift  ∈ [0, bridge_length]
-    #
-    # Lead-in  shift_min: the largest shift for which at least one axle is on
-    #   the bridge → min(axle_road_positions) - bridge_length
-    # Lead-out shift_max: the smallest shift at which all axles have left →
-    #   max(axle_road_positions)
-    #
-    # For computational efficiency with large convoys (200 vehicles × 9 axles
-    # ≈ 1 800 axles, 1 323 grid steps) we use numpy vectorised operations.
-
     if len(axle_road_positions) == 0:
-        return np.zeros(n_grid)
+        return {"env_max": np.zeros(n_grid), "env_min": np.zeros(n_grid)}
 
-    convoy_head = axle_road_positions.min()   # first axle on road
-    convoy_tail = axle_road_positions.max()   # last  axle on road
-    convoy_length = convoy_tail - convoy_head
+    convoy_head = axle_road_positions.min()
+    convoy_tail = axle_road_positions.max()
 
-    # shift_min: first moment any axle reaches the bridge start (x=0)
-    shift_min = convoy_head - 0.0            # axle at x=0 → shift=convoy_head
-    # shift_max: last moment any axle leaves the bridge end
-    shift_max = convoy_tail - bridge_length  # axle at x=bridge_length
+    shift_min = convoy_head - 0.0
+    shift_max = convoy_tail - bridge_length
 
-    # Build shift array (grid-aligned steps from min to max)
     n_steps = int(np.ceil((shift_max - shift_min) / GRID_SIZE)) + 1
     shifts  = shift_min + np.arange(n_steps) * GRID_SIZE
 
-    # ── Running envelope (updated at each sweep step) ─────────────────────────
-    envelope = np.zeros(n_grid)
+    # ── Separate sagging and hogging envelopes ────────────────────────────────
+    env_max = np.zeros(n_grid)   # tracks maximum (positive / sagging)
+    env_min = np.zeros(n_grid)   # tracks minimum (negative / hogging)
 
     for shift in shifts:
-        # Map each axle onto the bridge coordinate system
-        bridge_pos = axle_road_positions - shift   # position on bridge [m]
+        bridge_pos = axle_road_positions - shift
 
-        # Select only axles currently ON the bridge
         on_bridge = (bridge_pos >= 0.0) & (bridge_pos <= bridge_length)
         if not np.any(on_bridge):
             continue
 
-        bp_on   = bridge_pos[on_bridge]
-        ld_on   = axle_road_loads[on_bridge]
+        bp_on = bridge_pos[on_bridge]
+        ld_on = axle_road_loads[on_bridge]
 
-        # ── Snap axle positions to nearest grid index ─────────────────────────
-        # Using rounding (not floor) minimises positional quantisation error.
         grid_indices = np.clip(
             np.round(bp_on / GRID_SIZE).astype(int), 0, n_grid - 1
         )
 
-        # ── Assemble the load vector A [kN] on the bridge grid ────────────────
-        # Multiple axles can land on the same grid cell; np.add.at handles
-        # duplicate indices correctly (unlike fancy-indexing +=).
         axle_loads_on_bridge = np.zeros(n_grid)
         np.add.at(axle_loads_on_bridge, grid_indices, ld_on)
 
-        # ── Compute bending moment at every section (superposition) ──────────
-        # M[j] = Σ_i  U_M[i, j] * A[i]  =  (U_M.T @ A)[j]
-        # U_M rows = load positions, columns = section positions.
         M_vec = U_M.T @ axle_loads_on_bridge   # shape (n_grid,)
 
-        # ── Update running envelope ───────────────────────────────────────────
-        envelope = np.maximum(envelope, np.abs(M_vec))
+        # Update envelopes separately — no abs() here
+        env_max = np.maximum(env_max, M_vec)
+        env_min = np.minimum(env_min, M_vec)
 
-    return envelope
+    return {"env_max": env_max, "env_min": env_min}
 
 
 # =============================================================================
@@ -819,29 +867,55 @@ def cdf_from_fit(fit: dict, x: np.ndarray) -> np.ndarray:
 # 6.  FIGURE 6 – BENDING MOMENT ENVELOPE
 # =============================================================================
 
-def plot_figure6(grid_x: np.ndarray, envelope: np.ndarray, day_idx: int = 0):
-    """Replicate Fig. 6 of Mendoza-Lugo et al. (2024)."""
-    fig, ax = plt.subplots(figsize=(10, 4))
-    ax.plot(grid_x, envelope, color="steelblue", lw=1.2, label="M envelope")
-    ax.plot(grid_x, -envelope, color="steelblue", lw=1.2)
-    ax.fill_between(grid_x, -envelope, envelope, alpha=0.15, color="steelblue")
+def plot_figure6(grid_x: np.ndarray, env_max: np.ndarray, env_min: np.ndarray, day_idx: int = 0):
+    """
+    Replicate Fig. 6 — hogging (negative) plotted as upper boundary,
+    sagging (positive) as lower, matching the paper's Fig. 6 convention
+    where negative moments over supports read as the upper envelope peaks
+    and positive mid-span moments read as lower troughs.
 
-    max_abs = np.max(np.abs(envelope))
-    max_pos = grid_x[np.argmax(np.abs(envelope))]
+    Achieved simply by passing -env_min as the upper curve and
+    -env_max as the lower curve, which flips the sign of both envelopes.
+    """
+    fig, ax = plt.subplots(figsize=(10, 4))
+
+    # Flip signs: what was env_max (sagging, positive) becomes the lower
+    # boundary, and what was env_min (hogging, negative) becomes upper.
+    upper = -env_min   # hogging magnitude, now plotted positive (upper)
+    lower = -env_max   # sagging magnitude, now plotted negative (lower)
+
+    ax.plot(grid_x, upper, color="steelblue", lw=1.2, label="Hogging envelope (−M, flipped +)")
+    ax.plot(grid_x, lower, color="darkorange", lw=1.2, label="Sagging envelope (+M, flipped −)")
+    ax.fill_between(grid_x, lower, upper, alpha=0.15, color="steelblue")
+
+    # Find peak absolute value across both original envelopes
+    abs_max_idx = np.argmax(env_max)
+    abs_min_idx = np.argmin(env_min)
+
+    if env_max[abs_max_idx] >= abs(env_min[abs_min_idx]):
+        peak_pos = grid_x[abs_max_idx]
+        peak_val = -env_max[abs_max_idx]   # flipped sign for plot coords
+        peak_abs = env_max[abs_max_idx]
+    else:
+        peak_pos = grid_x[abs_min_idx]
+        peak_val = -env_min[abs_min_idx]   # flipped sign for plot coords
+        peak_abs = abs(env_min[abs_min_idx])
+
     ax.annotate(
-        f"Max |M| = {max_abs:.1f} kN·m",
-        xy=(max_pos, max_abs),
-        xytext=(max_pos + 10, max_abs * 0.85),
+        f"Max |M| = {peak_abs:.1f} kN·m",
+        xy=(peak_pos, peak_val),
+        xytext=(peak_pos + 10, peak_val * 0.85),
         arrowprops=dict(arrowstyle="->", color="crimson"),
         color="crimson", fontsize=9,
     )
-    ax.scatter([max_pos], [max_abs], color="crimson", s=60, zorder=5,
-               label=f"Max |M| = {max_abs:.1f} kN·m")
+    ax.scatter([peak_pos], [peak_val], color="crimson", s=60, zorder=5,
+               label=f"Max |M| = {peak_abs:.1f} kN·m")
 
-    # Mark span boundaries
+    # Span boundaries
     for k in range(1, N_SPANS):
         ax.axvline(k * SPAN_LENGTH, color="grey", lw=0.6, ls="--", alpha=0.5)
 
+    ax.axhline(0, color="black", lw=0.6, alpha=0.4)
     ax.set_xlabel("L [m]", fontsize=11)
     ax.set_ylabel("M [kN·m]", fontsize=11)
     ax.set_title(
@@ -855,8 +929,6 @@ def plot_figure6(grid_x: np.ndarray, envelope: np.ndarray, day_idx: int = 0):
     plt.savefig(FIG6_PATH, dpi=150)
     plt.close(fig)
     print(f"[Figure 6 saved] → {FIG6_PATH}")
-
-
 # =============================================================================
 # 7.  FIGURE 7 – EXCEEDANCE PROBABILITY PLOT
 # =============================================================================
@@ -993,16 +1065,32 @@ def main():
     daily_maxima  = np.zeros(N_DAYS)
     saved_envelope = None   # save day-1 envelope for Figure 6
 
+    # ── Initialise saved envelopes ────────────────────────────────────────────
+    saved_env_max = None
+    saved_env_min = None
+
     for day in range(N_DAYS):
-        convoy  = simulate_one_day(df, grid_x, gap_samples, rng,
-                                   speed_kmh=HIGHWAY_SPEED_KMH,
-                                   vehicles_per_day=VEHICLES_PER_DAY)
-        envelope = compute_daily_moment_envelope(convoy, grid_x, U_M,
-                                                 BRIDGE_LENGTH)
-        daily_maxima[day] = np.max(np.abs(envelope))
+        # Simulate two statistically independent lanes
+        convoy_lane1 = simulate_one_lane(df, grid_x, gap_samples, rng,
+                                         speed_kmh=HIGHWAY_SPEED_KMH,
+                                         vehicles_per_day=VEHICLES_PER_DAY)
+        convoy_lane2 = simulate_one_lane(df, grid_x, gap_samples, rng,
+                                         speed_kmh=HIGHWAY_SPEED_KMH,
+                                         vehicles_per_day=VEHICLES_PER_DAY)
+
+        result  = compute_daily_moment_envelope(
+            convoy_lane1, convoy_lane2, grid_x, U_M, BRIDGE_LENGTH,
+            lane_factor=LANE_FACTOR_MOMENT
+        )
+        env_max = result["env_max"]
+        env_min = result["env_min"]
+
+        # EVA uses absolute daily maximum across both envelopes
+        daily_maxima[day] = np.max(np.maximum(np.abs(env_max), np.abs(env_min)))
 
         if day == 0:
-            saved_envelope = envelope.copy()
+            saved_env_max = env_max.copy()
+            saved_env_min = env_min.copy()
 
         if (day + 1) % 20 == 0 or day == 0:
             print(f"         Day {day+1:3d}/{N_DAYS}  "
@@ -1016,7 +1104,7 @@ def main():
     # ── 8.4  Figure 6 ─────────────────────────────────────────────────────────
     print("=" * 70)
     print("STEP 2c  Generating Figure 6 …")
-    plot_figure6(grid_x, saved_envelope, day_idx=0)
+    plot_figure6(grid_x, saved_env_max, saved_env_min, day_idx=0)
 
     # ── 8.5  Extreme Value Analysis ───────────────────────────────────────────
     print("=" * 70)
